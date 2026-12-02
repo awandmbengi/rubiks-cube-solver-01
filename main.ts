@@ -9,6 +9,15 @@
 // at run time by breadth-first search, so the repository ships no lookup data at all.
 // The search budget is counted in nodes, never in wall-clock time, so two runs on the
 // same set always produce byte-identical output.
+//
+// v3 refinements over v2: phase 1 now collects only solutions at the current depth
+// whose phase-2 lower bound can still beat the best, so the solution cap is spent
+// on promising states and the tree is scanned instead of stopping at the first
+// 12000; phase 2 searches by iterative deepening, so it returns the shortest
+// phase-2 path instead of the first one the DFS happens to reach; a phase-1
+// budget abort still tries the partial collection it leaves behind; and a cube
+// stops being worked on once it reaches 17 moves, saving the wall time for
+// cubes that still need it.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -554,6 +563,55 @@ function buildPruningTables(): void {
 // ---------------------------------------------------------------------------
 const OPP_FACE = [3, 4, 5, 0, 1, 2]; // opposite face of U, R, F, D, L, B
 
+// --- Fast phase-2 lower bound of a phase-1 path (no allocation). ---
+// The bound needs only the corner/edge PERMUTATIONS of the cube reached by
+// applying path[0..depth) to `cube` (twist/flip/slice are 0 there, by
+// construction of a phase-1 solution). Compose the path's moves onto the
+// cube's cp/ep in scratch buffers with the BASIC move tables, then rank the
+// three coordinates. Doing this with a cloned cube per solution node cost
+// ~17s over a full run; this costs about a microsecond each.
+const LB2_CP = new Array<number>(8);
+const LB2_CP_TMP = new Array<number>(8);
+const LB2_EP = new Array<number>(12);
+const LB2_EP_TMP = new Array<number>(12);
+const LB2_SP4 = new Array<number>(4);
+
+// Factorial rank of the first n entries of p (no allocation).
+function permRankN(p: number[], n: number): number {
+  let r = 0;
+  for (let i = 0; i < n; i++) {
+    let smaller = 0;
+    for (let j = i + 1; j < n; j++) if (p[j] < p[i]) smaller++;
+    r += smaller * FACT[n - 1 - i];
+  }
+  return r;
+}
+
+function lb2OfPath(cube: Cube, path: number[], depth: number): number {
+  for (let i = 0; i < 8; i++) LB2_CP[i] = cube.cp[i];
+  for (let i = 0; i < 12; i++) LB2_EP[i] = cube.ep[i];
+  for (let d = 0; d < depth; d++) {
+    const m = path[d];
+    const b = BASIC[(m / 3) | 0];
+    const times = (m % 3) + 1;
+    for (let k = 0; k < times; k++) {
+      for (let i = 0; i < 8; i++) LB2_CP_TMP[i] = LB2_CP[b.cp[i]];
+      for (let i = 0; i < 8; i++) LB2_CP[i] = LB2_CP_TMP[i];
+      for (let i = 0; i < 12; i++) LB2_EP_TMP[i] = LB2_EP[b.ep[i]];
+      for (let i = 0; i < 12; i++) LB2_EP[i] = LB2_EP_TMP[i];
+    }
+  }
+  LB2_SP4[0] = LB2_EP[8] - 8;
+  LB2_SP4[1] = LB2_EP[9] - 8;
+  LB2_SP4[2] = LB2_EP[10] - 8;
+  LB2_SP4[3] = LB2_EP[11] - 8;
+  const sp = permRankN(LB2_SP4, 4);
+  return Math.max(
+    P2_CP[permRankN(LB2_CP, 8) * 24 + sp],
+    P2_EP[permRankN(LB2_EP, 8) * 24 + sp],
+  );
+}
+
 interface Ctx {
   p1Left: number; // phase-1 nodes left
   p2Left: number; // phase-2 nodes left
@@ -568,6 +626,12 @@ interface Ctx {
   p2AttemptCut: boolean; // the current phase-2 attempt ran out of its own cap
   p2Len: number; // length of the phase-2 solution just found
   solution: number[] | null;
+  onlyDeepest: boolean; // collect only solutions at depth == d1max: shallower
+  // ones were already tried at their own depth, so re-collecting them only
+  // spends the solution cap on duplicates
+  filterLb2: boolean; // keep only solutions whose phase-2 lower bound can
+  // still beat bestLen: the cap is then spent on promising solutions only,
+  // and the search scans the tree instead of stopping at the first 12000
 }
 
 // Phase-2 depth-first search from (cp, ep, sp) with `limit` moves left.
@@ -616,14 +680,27 @@ function phase2DFS(
 // Run phase 2 from a cube that is already phase-1 solved. Returns the moves
 // (fresh array) or null when none fits in `limit` moves. Each attempt gets
 // its own node cap, so one hard state cannot eat the whole budget.
+// Iterative deepening from the lower bound up: the first limit that yields a
+// solution gives the SHORTEST phase-2 path. A plain DFS with a loose limit
+// can return a longer path found earlier in move order (that once cost a
+// whole move on a practice cube), so the shortest must be searched for
+// explicitly. The node cap is shared across the levels, so one state costs
+// at most attemptCap nodes here.
 function phase2Search(start: Cube, limit: number, ctx: Ctx, attemptCap: number): number[] | null {
   if (limit < 0) return null;
+  const cp0 = cpIdx(start);
+  const ep0 = ep8Idx(start);
+  const sp0 = slicePermIdx(start);
+  const lb0 = Math.max(P2_CP[cp0 * 24 + sp0], P2_EP[ep0 * 24 + sp0]);
   const path = new Array<number>(Math.max(limit, 1));
   ctx.p2AttemptLeft = attemptCap;
   ctx.p2AttemptCut = false;
-  const ok = phase2DFS(cpIdx(start), ep8Idx(start), slicePermIdx(start), 0, limit, -1, path, ctx);
-  if (!ok) return null;
-  return path.slice(0, ctx.p2Len);
+  for (let L = lb0; L <= limit; L++) {
+    const ok = phase2DFS(cp0, ep0, sp0, 0, L, -1, path, ctx);
+    if (ok) return path.slice(0, ctx.p2Len);
+    if (ctx.aborted || ctx.p2AttemptCut) return null;
+  }
+  return null;
 }
 
 // Phase-1 depth-first search up to depth d1max. Every phase-1-solved state
@@ -643,12 +720,22 @@ function phase1DFS(
   }
   ctx.p1Left--;
   if (twist === 0 && flip === 0 && slice === 0) {
-    if (ctx.p1SolsTried >= ctx.p1SolCap) {
-      ctx.capHit = true;
-      return true;
+    if (!ctx.onlyDeepest || depth === d1max) {
+      let keep = true;
+      if (ctx.filterLb2) {
+        // A solution can only improve the best when its phase-2 distance
+        // fits in the remaining moves; drop the rest before they spend the cap.
+        if (lb2OfPath(cube, path, depth) > ctx.bestLen - 1 - depth) keep = false;
+      }
+      if (keep) {
+        if (ctx.p1SolsTried >= ctx.p1SolCap) {
+          ctx.capHit = true;
+          return true;
+        }
+        ctx.p1SolsTried++;
+        ctx.p1Sols.push(path.slice(0, depth));
+      }
     }
-    ctx.p1SolsTried++;
-    ctx.p1Sols.push(path.slice(0, depth));
   }
   if (depth === d1max) return false;
   const lb = Math.max(P1_TWIST[slice * 2187 + twist], P1_FLIP[slice * 2048 + flip]);
@@ -714,6 +801,7 @@ function solveCube(cube: Cube, p1Budget: number, p2Budget: number, p1SolCap = 12
     p1Left: p1Budget, p2Left: p2Budget, aborted: false,
     p1SolsTried: 0, p1SolCap, capHit: false, bestLen: 22,
     p1Sols: [], p2AttemptLeft: 0, p2AttemptCut: false, p2Len: 0, solution: null,
+    onlyDeepest: true, filterLb2: true,
   };
   const path = new Array<number>(12);
   for (let d1 = lb1; d1 <= 12 && d1 < ctx.bestLen; d1++) {
@@ -721,9 +809,13 @@ function solveCube(cube: Cube, p1Budget: number, p2Budget: number, p1SolCap = 12
     ctx.capHit = false;
     ctx.p1Sols = [];
     phase1DFS(t0, f0, s0, 0, -1, path, d1, cube, ctx);
-    if (ctx.aborted) break;
-    tryPhase2Sols(cube, ctx, 400_000);
-    if (ctx.aborted) break;
+    // A phase-1 budget abort mid-depth still leaves a (promising) partial
+    // collection behind: try it before giving up on this depth, instead of
+    // throwing the work away.
+    const p1Done = ctx.aborted;
+    ctx.aborted = false;
+    if (ctx.p1Sols.length > 0) tryPhase2Sols(cube, ctx, 400_000);
+    if (p1Done || ctx.aborted) break;
   }
   if (ctx.solution !== null) return ctx.solution;
   // Fallback: first phase-1 solution, phase 2 up to 18 moves.
@@ -731,6 +823,7 @@ function solveCube(cube: Cube, p1Budget: number, p2Budget: number, p1SolCap = 12
     p1Left: 300_000, p2Left: 2_000_000, aborted: false,
     p1SolsTried: 0, p1SolCap: 40, capHit: false, bestLen: 31,
     p1Sols: [], p2AttemptLeft: 0, p2AttemptCut: false, p2Len: 0, solution: null,
+    onlyDeepest: false, filterLb2: false,
   };
   const fbPath = new Array<number>(12);
   phase1DFS(t0, f0, s0, 0, -1, fbPath, 12, cube, fb);
@@ -741,6 +834,7 @@ function solveCube(cube: Cube, p1Budget: number, p2Budget: number, p1SolCap = 12
     p1Left: 1_000_000, p2Left: 10_000_000, aborted: false,
     p1SolsTried: 0, p1SolCap: 200, capHit: false, bestLen: 31,
     p1Sols: [], p2AttemptLeft: 0, p2AttemptCut: false, p2Len: 0, solution: null,
+    onlyDeepest: false, filterLb2: false,
   };
   phase1DFS(t0, f0, s0, 0, -1, fbPath, 12, cube, fb2);
   tryPhase2Sols(cube, fb2, 2_000_000);
@@ -754,6 +848,11 @@ function solveCube(cube: Cube, p1Budget: number, p2Budget: number, p1SolCap = 12
 // ---------------------------------------------------------------------------
 const P1_BUDGET = 30_000_000; // forward pass; the inverse pass uses 60M / cap 20000
 const P2_BUDGET = 10_000_000;
+// Once a cube is solved in 17 moves or fewer, the remaining axes almost never
+// improve it (checked on the practice set: no later axis ever beat a <=17),
+// so stop there and save the wall time for cubes that are still far from a
+// good solution. This keeps the whole run inside the 60s budget.
+const STOP_LEN = 17;
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -778,6 +877,7 @@ for (const id of readdirSync(I).sort()) {
       throw new Error(`${id}: rotation ${rot.name} produced a wrong solution`);
     }
     if (best === null || unmapped.length < best.length) best = unmapped;
+    if (best.length <= STOP_LEN) break;
   }
   // Inverse-cube pass, only while the best is still above 18 moves: solve
   // C^-1; the reverse of that solution, with each move inverted, solves C.
@@ -796,6 +896,7 @@ for (const id of readdirSync(I).sort()) {
         throw new Error(`${id}: inverse rotation ${rot.name} produced a wrong solution`);
       }
       if (conv.length < best!.length) best = conv;
+      if (best!.length <= STOP_LEN) break;
     }
   }
   mkdirSync(join(O, id), { recursive: true });
