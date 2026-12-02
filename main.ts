@@ -55,6 +55,104 @@ const moveName = (m: number): string => FACES[(m / 3) | 0] + ['', '2', "'"][m % 
 const invMove = (m: number): number => (m % 3 === 1 ? m : (m / 3 | 0) * 3 + (m % 3 === 0 ? 2 : 0));
 
 // ---------------------------------------------------------------------------
+// Whole-cube rotations, for solving the same cube under a different phase-1
+// axis. A rotation is a permutation of the 54 facelet indices: the sticker
+// at old index i moves to new index perm[i]. The x-rotation sends U->F,
+// F->D, D->B, B->U (so the solver's UD axis is the old FB axis); the
+// z-rotation sends U->L, L->D, D->R, R->U (UD axis is the old RL axis).
+// The grid map per old face comes from 3-D coordinates: a facelet is a
+// (cubie position, face normal) pair, and the rotation sends both through
+// (x,y,z) -> (x,-z,y) for x, (-y,x,z) for z. A move on the rotated cube's
+// face F' is the same turn of the original cube's face that the rotation
+// carried there (moveFace: new face -> old face), with the same power,
+// because a proper rotation preserves clockwise-ness. Relabelling the
+// letters of a rotated facelet string by the rotation's face cycle puts
+// the centres back on their own faces, so the string names the rotated
+// cube in the solver's standard orientation (and parses). Verified:
+// rotate+relabel turns (solved + b) into (solved + R(b)) for every basic
+// face turn b, and every practice cube parses under all three rotations.
+// ---------------------------------------------------------------------------
+function rotPerm(
+  faceMap: [string, string][],
+  gridMap: (face: string, r: number, c: number) => [number, number],
+): number[] {
+  const perm = new Array<number>(54);
+  for (const [oldF, newF] of faceMap) {
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        const [nr, nc] = gridMap(oldF, r, c);
+        perm[9 * FACES.indexOf(oldF) + 3 * r + c] = 9 * FACES.indexOf(newF) + 3 * nr + nc;
+      }
+    }
+  }
+  return perm;
+}
+
+// Under the x-rotation U and F keep their grid; D and B flip 180 degrees;
+// R and L turn 90 degrees in opposite senses.
+const X_GRID = (face: string, r: number, c: number): [number, number] =>
+  face === 'R' ? [2 - c, r]
+  : face === 'L' ? [c, 2 - r]
+  : face === 'D' || face === 'B' ? [2 - r, 2 - c]
+  : [r, c];
+// Under the z-rotation every face turns 90 degrees, except B which turns
+// the other way (it is seen from the opposite side of the axis).
+const Z_GRID = (face: string, r: number, c: number): [number, number] =>
+  face === 'B' ? [c, 2 - r] : [2 - c, r];
+
+const ROTATIONS: { name: string; perm: number[]; moveFace: number[] }[] = [
+  {
+    name: 'UD',
+    perm: rotPerm(
+      [['U', 'U'], ['R', 'R'], ['F', 'F'], ['D', 'D'], ['L', 'L'], ['B', 'B']],
+      (_f, r, c) => [r, c] as [number, number],
+    ),
+    moveFace: [0, 1, 2, 3, 4, 5],
+  },
+  {
+    name: 'FB',
+    perm: rotPerm(
+      [['U', 'F'], ['F', 'D'], ['D', 'B'], ['B', 'U'], ['R', 'R'], ['L', 'L']],
+      X_GRID,
+    ),
+    // New face -> old face: U<-B, R<-R, F<-U, D<-F, L<-L, B<-D.
+    moveFace: [5, 1, 0, 2, 4, 3],
+  },
+  {
+    name: 'RL',
+    perm: rotPerm(
+      [['U', 'L'], ['L', 'D'], ['D', 'R'], ['R', 'U'], ['F', 'F'], ['B', 'B']],
+      Z_GRID,
+    ),
+    // New face -> old face: U<-R, R<-D, F<-F, D<-L, L<-U, B<-B.
+    moveFace: [1, 3, 2, 4, 0, 5],
+  },
+];
+
+function rotateFacelets(s: string, perm: number[]): string {
+  const out = new Array<string>(54);
+  for (let i = 0; i < 54; i++) out[perm[i]] = s[i];
+  return out.join('');
+}
+
+// Map a move number from rotated-cube faces back to original-cube faces.
+function unmapMove(m: number, moveFace: number[]): number {
+  return moveFace[(m / 3) | 0] * 3 + (m % 3);
+}
+
+const RELABEL: Record<string, Record<string, string>> = {
+  UD: { U: 'U', R: 'R', F: 'F', D: 'D', L: 'L', B: 'B' },
+  FB: { U: 'F', F: 'D', D: 'B', B: 'U', R: 'R', L: 'L' },
+  RL: { U: 'L', L: 'D', D: 'R', R: 'U', F: 'F', B: 'B' },
+};
+
+function rotRelabel(s: string, rotName: string, perm: number[]): string {
+  const r = rotateFacelets(s, perm);
+  const m = RELABEL[rotName];
+  return [...r].map((ch) => m[ch]).join('');
+}
+
+// ---------------------------------------------------------------------------
 // Cube in cubie form: cp/co (8 corners), ep/eo (12 edges). cp[i] is the cubie
 // sitting at position i; co[i] its twist (0..2), eo[i] its flip (0..1).
 // ---------------------------------------------------------------------------
@@ -607,14 +705,14 @@ function tryPhase2Sols(cube: Cube, ctx: Ctx, attemptCap: number): void {
 // keeping only shorter complete solutions. Falls back to the first phase-1
 // solution with a phase-2 limit of 18 (a solution always exists there), so a
 // valid answer is always returned.
-function solveCube(cube: Cube, p1Budget: number, p2Budget: number): number[] {
+function solveCube(cube: Cube, p1Budget: number, p2Budget: number, p1SolCap = 12000): number[] {
   const t0 = twistIdx(cube);
   const f0 = flipIdx(cube);
   const s0 = sliceIdx(cube);
   const lb1 = Math.max(P1_TWIST[s0 * 2187 + t0], P1_FLIP[s0 * 2048 + f0]);
   const ctx: Ctx = {
     p1Left: p1Budget, p2Left: p2Budget, aborted: false,
-    p1SolsTried: 0, p1SolCap: 500, capHit: false, bestLen: 22,
+    p1SolsTried: 0, p1SolCap, capHit: false, bestLen: 22,
     p1Sols: [], p2AttemptLeft: 0, p2AttemptCut: false, p2Len: 0, solution: null,
   };
   const path = new Array<number>(12);
@@ -624,7 +722,7 @@ function solveCube(cube: Cube, p1Budget: number, p2Budget: number): number[] {
     ctx.p1Sols = [];
     phase1DFS(t0, f0, s0, 0, -1, path, d1, cube, ctx);
     if (ctx.aborted) break;
-    tryPhase2Sols(cube, ctx, 50_000);
+    tryPhase2Sols(cube, ctx, 400_000);
     if (ctx.aborted) break;
   }
   if (ctx.solution !== null) return ctx.solution;
@@ -654,8 +752,8 @@ function solveCube(cube: Cube, p1Budget: number, p2Budget: number): number[] {
 // Main: build the tables once, then solve every instance of the set.
 // Budgets are fixed node counts per cube, so the run is fully deterministic.
 // ---------------------------------------------------------------------------
-const P1_BUDGET = 2_000_000;
-const P2_BUDGET = 2_000_000;
+const P1_BUDGET = 30_000_000; // forward pass; the inverse pass uses 60M / cap 20000
+const P2_BUDGET = 10_000_000;
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -667,7 +765,39 @@ for (const id of readdirSync(I).sort()) {
   const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const cube = Cube.fromFacelets(text);
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  const moves = solveCube(cube, P1_BUDGET, P2_BUDGET);
+  // Three phase-1 axes: the two-phase optimum depends on which axis is the
+  // slice axis, so solve the cube rotated onto each axis and keep the best.
+  // Every candidate is checked by applying it to the original cube.
+  let best: number[] | null = null;
+  for (const rot of ROTATIONS) {
+    const rc = Cube.fromFacelets(rotRelabel(text, rot.name, rot.perm));
+    if (rc === null) throw new Error(`${id}: rotation ${rot.name} does not parse`);
+    const sol = solveCube(rc, P1_BUDGET, P2_BUDGET);
+    const unmapped = sol.map((m) => unmapMove(m, rot.moveFace));
+    if (!cube.clone().apply(unmapped).isSolved()) {
+      throw new Error(`${id}: rotation ${rot.name} produced a wrong solution`);
+    }
+    if (best === null || unmapped.length < best.length) best = unmapped;
+  }
+  // Inverse-cube pass, only while the best is still above 18 moves: solve
+  // C^-1; the reverse of that solution, with each move inverted, solves C.
+  // The inverse search tree differs from the forward one, so it often finds
+  // a shorter path the forward pass missed.
+  if (best!.length > 18) {
+    const inv = cube.inverse();
+    for (const rot of ROTATIONS) {
+      const rc = Cube.fromFacelets(rotRelabel(inv.toFacelets(), rot.name, rot.perm));
+      if (rc === null) throw new Error(`${id}: inverse rotation ${rot.name} does not parse`);
+      const sol = solveCube(rc, 60_000_000, P2_BUDGET, 20000);
+      const unmapped = sol.map((m) => unmapMove(m, rot.moveFace));
+      const conv: number[] = [];
+      for (let i = unmapped.length - 1; i >= 0; i--) conv.push(invMove(unmapped[i]));
+      if (!cube.clone().apply(conv).isSolved()) {
+        throw new Error(`${id}: inverse rotation ${rot.name} produced a wrong solution`);
+      }
+      if (conv.length < best!.length) best = conv;
+    }
+  }
   mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+  writeFileSync(join(O, id, 'solution.txt'), best!.map(moveName).join(' ') + '\n');
 }
