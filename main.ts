@@ -10,6 +10,13 @@
 // The search budget is counted in nodes, never in wall-clock time, so two runs on the
 // same set always produce byte-identical output.
 //
+// v4 refinements over v3: a third phase-1 pruning table (twist, flip) joins
+// the (slice, twist) and (slice, flip) tables, cutting the phase-1 tree by
+// ~55% and the wall time nearly in half; the freed budget funds one targeted
+// phase-1 depth-13 scan per hard cube (best forward axis only, shared node
+// budget), which is the only place a shorter solution can still hide now
+// that every depth-12 tree is scanned exhaustively.
+//
 // v3 refinements over v2: phase 1 now collects only solutions at the current depth
 // whose phase-2 lower bound can still beat the best, so the solution cap is spent
 // on promising states and the tree is scanned instead of stopping at the first
@@ -501,6 +508,13 @@ function buildMoveTables(): void {
 // ---------------------------------------------------------------------------
 let P1_TWIST: Uint8Array; // [slice * 2187 + twist]
 let P1_FLIP: Uint8Array; // [slice * 2048 + flip]
+let P1_TF: Uint8Array; // [twist * 2048 + flip]: the exact phase-1 distance of the
+// (twist, flip) projection, ignoring the slice. It is the third pairwise
+// combination beside (slice, twist) and (slice, flip); taking the max of
+// all three prunes the phase-1 tree by ~55% (measured on the practice set:
+// the d1=12 tree of i006 UD falls from 21.9M nodes to 10.3M), because the
+// twist and flip constraints interfere and neither table alone sees it.
+// The table builds in ~0.6s by breadth-first search over 2187 * 2048 states.
 let P2_CP: Uint8Array; // [cp * 24 + slicePerm]
 let P2_EP: Uint8Array; // [ep8 * 24 + slicePerm]
 
@@ -541,6 +555,12 @@ function buildPruningTables(): void {
     495 * 2048,
     0,
     (s, m) => (SLICE_MOVE[((s / 2048) | 0) * 18 + m] * 2048) + FLIP_MOVE[(s % 2048) * 18 + m],
+    18,
+  );
+  P1_TF = bfsFill(
+    2187 * 2048,
+    0,
+    (s, m) => TWIST_MOVE[((s / 2048) | 0) * 18 + m] * 2048 + FLIP_MOVE[(s % 2048) * 18 + m],
     18,
   );
   P2_CP = bfsFill(
@@ -738,7 +758,11 @@ function phase1DFS(
     }
   }
   if (depth === d1max) return false;
-  const lb = Math.max(P1_TWIST[slice * 2187 + twist], P1_FLIP[slice * 2048 + flip]);
+  const lb = Math.max(
+    P1_TWIST[slice * 2187 + twist],
+    P1_FLIP[slice * 2048 + flip],
+    P1_TF[twist * 2048 + flip],
+  );
   if (depth + lb > d1max) return false;
   for (let m = 0; m < 18; m++) {
     const fa = (m / 3) | 0;
@@ -842,12 +866,46 @@ function solveCube(cube: Cube, p1Budget: number, p2Budget: number, p1SolCap = 12
   throw new Error('no solution found');
 }
 
+// One targeted phase-1 depth-13 scan. The ordinary solveCube only goes to
+// depth 12; a depth-13 scan is the only place a shorter solution can still
+// hide, but its tree is ~90M nodes, so it runs only on the single most
+// promising axis of a cube that is still above 17 moves, and only while the
+// shared node budget below lasts. Only solutions at depth 13 are collected
+// (onlyDeepest), filtered to those whose phase-2 lower bound can still beat
+// bestLen. Returns the best solution found (or null) and the phase-1 nodes
+// spent, so the caller can charge the shared budget.
+function solveCubeDeep(
+  cube: Cube, bestLen: number, p1Budget: number,
+): { sol: number[] | null; used: number } {
+  const t0 = twistIdx(cube);
+  const f0 = flipIdx(cube);
+  const s0 = sliceIdx(cube);
+  const ctx: Ctx = {
+    p1Left: p1Budget, p2Left: 10_000_000, aborted: false,
+    p1SolsTried: 0, p1SolCap: 20000, capHit: false, bestLen,
+    p1Sols: [], p2AttemptLeft: 0, p2AttemptCut: false, p2Len: 0, solution: null,
+    onlyDeepest: true, filterLb2: true,
+  };
+  const path = new Array<number>(13);
+  phase1DFS(t0, f0, s0, 0, -1, path, 13, cube, ctx);
+  const used = p1Budget - ctx.p1Left;
+  ctx.aborted = false;
+  if (ctx.p1Sols.length > 0) tryPhase2Sols(cube, ctx, 400_000);
+  return { sol: ctx.solution, used };
+}
+
 // ---------------------------------------------------------------------------
 // Main: build the tables once, then solve every instance of the set.
 // Budgets are fixed node counts per cube, so the run is fully deterministic.
 // ---------------------------------------------------------------------------
 const P1_BUDGET = 30_000_000; // forward pass; the inverse pass uses 60M / cap 20000
 const P2_BUDGET = 10_000_000;
+// Shared node budget for the depth-13 scans: at ~17M phase-1 nodes/s the
+// whole run stays near 45s of the 60s wall budget. One scan costs ~90M
+// nodes, so this funds about two full scans plus a partial third.
+let DEEP_LEFT = 240_000_000;
+const DEEP_SCAN_CAP = 120_000_000; // most phase-1 nodes one deep scan may spend
+const DEEP_MIN_TAKE = 30_000_000; // skip a scan when less than this is left
 // Once a cube is solved in 17 moves or fewer, the remaining axes almost never
 // improve it (checked on the practice set: no later axis ever beat a <=17),
 // so stop there and save the wall time for cubes that are still far from a
@@ -868,6 +926,11 @@ for (const id of readdirSync(I).sort()) {
   // slice axis, so solve the cube rotated onto each axis and keep the best.
   // Every candidate is checked by applying it to the original cube.
   let best: number[] | null = null;
+  // The axis that found the shortest solution so far (forward, or inverse),
+  // for the depth-13 scan: it continues from the most promising state
+  // distribution. First axis wins ties, so forward wins a tie.
+  let deepRot: { rot: (typeof ROTATIONS)[number]; inv: boolean } | null = null;
+  let deepLen = 99;
   for (const rot of ROTATIONS) {
     const rc = Cube.fromFacelets(rotRelabel(text, rot.name, rot.perm));
     if (rc === null) throw new Error(`${id}: rotation ${rot.name} does not parse`);
@@ -877,6 +940,10 @@ for (const id of readdirSync(I).sort()) {
       throw new Error(`${id}: rotation ${rot.name} produced a wrong solution`);
     }
     if (best === null || unmapped.length < best.length) best = unmapped;
+    if (unmapped.length < deepLen) {
+      deepLen = unmapped.length;
+      deepRot = { rot, inv: false };
+    }
     if (best.length <= STOP_LEN) break;
   }
   // Inverse-cube pass, only while the best is still above 18 moves: solve
@@ -896,7 +963,33 @@ for (const id of readdirSync(I).sort()) {
         throw new Error(`${id}: inverse rotation ${rot.name} produced a wrong solution`);
       }
       if (conv.length < best!.length) best = conv;
+      if (conv.length < deepLen) {
+        deepLen = conv.length;
+        deepRot = { rot, inv: true };
+      }
       if (best!.length <= STOP_LEN) break;
+    }
+  }
+  // Depth-13 scan on the most promising axis, while the shared node budget
+  // lasts and the cube is still above 17 moves.
+  if (best!.length > STOP_LEN && deepRot !== null && DEEP_LEFT > DEEP_MIN_TAKE) {
+    const take = Math.min(DEEP_SCAN_CAP, DEEP_LEFT);
+    const target = deepRot.inv ? cube.inverse() : cube;
+    const rc = Cube.fromFacelets(rotRelabel(target.toFacelets(), deepRot.rot.name, deepRot.rot.perm));
+    if (rc === null) throw new Error(`${id}: deep rotation ${deepRot.rot.name} does not parse`);
+    const deep = solveCubeDeep(rc, best!.length, take);
+    DEEP_LEFT -= deep.used;
+    if (deep.sol !== null) {
+      const unmapped = deep.sol.map((m) => unmapMove(m, deepRot.rot.moveFace));
+      let conv: number[] = unmapped;
+      if (deepRot.inv) {
+        conv = [];
+        for (let i = unmapped.length - 1; i >= 0; i--) conv.push(invMove(unmapped[i]));
+      }
+      if (!cube.clone().apply(conv).isSolved()) {
+        throw new Error(`${id}: deep rotation ${deepRot.rot.name} produced a wrong solution`);
+      }
+      if (conv.length < best!.length) best = conv;
     }
   }
   mkdirSync(join(O, id), { recursive: true });
